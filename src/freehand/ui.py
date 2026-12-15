@@ -8,6 +8,7 @@ under `⎿`, edits as coloured diffs, and the model's context edits. Interactive
 from __future__ import annotations
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import hashlib
 import json
@@ -2409,13 +2410,22 @@ class Interactive:
         elif cmd == "/model":
             if not arg:
                 models = self.models()
+                others = self.other_connection_models() if not self.agent.items else []
                 current = str(self.agent.cfg["model"])
-                if models:
-                    rows = [(m, "current" if m == current else "") for m in models]
+                if models or others:
+                    profiles = session.load_settings().get("connections") or {}
+                    name = profiles.get(self.agent.cfg.get("connection_id"), {}).get("name", "")
+                    rows = [(m, " · ".join(filter(None, (name, "current" if m == current else ""))))
+                            for m in models]
+                    rows += [(m, name) for _, name, m in others]
                     pick = self.select("Model", rows, initial=models.index(current) if current in models else 0,
                                        subtitle="Used for this session and new ones · type a name the list "
                                                 "does not have to use it",
                                        typed=("Use “{}”", "a name the service did not list"))
+                    if isinstance(pick, int) and pick >= len(models):
+                        cid, _, model = others[pick - len(models)]
+                        self.switch_connection(cid, model)
+                        return None
                     # a typed name was asked for as it is: not asked about again
                     arg = pick if isinstance(pick, str) else models[pick] if pick is not None else ""
                     if isinstance(pick, str):
@@ -3051,6 +3061,52 @@ class Interactive:
             return []
         self.model_cache[key] = list(got)
         return list(got)
+
+    def other_connection_models(self) -> list[tuple[str, str, str]]:
+        """Discover saved connections independently: one unavailable service must not hide the others."""
+        data = connections.materialize(session.read_settings())
+        profiles = [(cid, p) for cid, p in data["connections"].items()
+                    if cid != self.agent.cfg.get("connection_id")]
+        if not profiles:
+            return []
+
+        def fetch(entry: tuple[str, dict]) -> list[tuple[str, str, str]]:
+            cid, profile = entry
+            try:
+                config = profile["config"]
+                if config.get("provider") != providers.CHAT and not connections.credential(config)["ready"]:
+                    return []
+                cfg = connections.picker_config(cid, self.cwd)
+                return [(cid, profile["name"], m) for m in offered_models(cfg)]
+            except Exception:                            # third-party errors can contain credentials
+                return []
+
+        def fetch_all() -> list[tuple[str, str, str]]:
+            with ThreadPoolExecutor(max_workers=min(8, len(profiles))) as pool:
+                return [row for rows in pool.map(fetch, profiles) for row in rows]
+
+        done, rows = self.wait("Listing other connections' models", fetch_all)
+        return rows if done else []
+
+    def switch_connection(self, cid: str, model: str) -> None:
+        # A connection owns its transcript format and credentials; only an unused session can give way to it.
+        if self.agent.items or self.busy:
+            return
+        try:
+            connections.mutate({"operation": "activate", "id": cid, "model": model})
+        except ValueError as exc:
+            self.say(str(exc), "err")
+            return
+        overrides = {k: v for k, v in self.overrides.items() if k not in session.CONNECTION_SETTINGS}
+        before = self.dir
+        d = session.create(self.cwd, interactive=True, overrides={**overrides, **self.permissions()})
+        self.open(d)
+        self.overrides = overrides
+        self.model_cache.clear()
+        discard(before)
+        self.forget_inputs()
+        self.start_over()
+        self.say(f"Model: {self.agent.cfg['model']}")
 
 
 def label_text(entry: dict[str, Any]) -> str:
