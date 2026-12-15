@@ -8,12 +8,12 @@ under `⎿`, edits as coloured diffs, and the model's context edits. Interactive
 from __future__ import annotations
 
 import contextlib
-from concurrent.futures import ThreadPoolExecutor
 import difflib
 import hashlib
 import json
 import math
 import os
+import queue
 import re
 import shlex
 import subprocess
@@ -3078,12 +3078,31 @@ class Interactive:
                     return []
                 cfg = connections.picker_config(cid, self.cwd)
                 return [(cid, profile["name"], m) for m in offered_models(cfg)]
-            except Exception:                            # third-party errors can contain credentials
+            except Exception:  # noqa: BLE001 -- third-party errors can contain credentials
                 return []
 
         def fetch_all() -> list[tuple[str, str, str]]:
-            with ThreadPoolExecutor(max_workers=min(8, len(profiles))) as pool:
-                return [row for rows in pool.map(fetch, profiles) for row in rows]
+            pending: queue.Queue = queue.Queue()
+            for i, profile in enumerate(profiles):
+                pending.put((i, profile))
+            rows: list[list[tuple[str, str, str]]] = [[] for _ in profiles]
+
+            def work() -> None:
+                while True:
+                    try:
+                        i, profile = pending.get_nowait()
+                    except queue.Empty:
+                        return
+                    rows[i] = fetch(profile)
+
+            # Esc leaves discovery to finish in the background, as tui.wait does; it must not delay quitting.
+            threads = [threading.Thread(target=work, name="freehand-models", daemon=True)
+                       for _ in range(min(8, len(profiles)))]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            return [row for group in rows for row in group]
 
         done, rows = self.wait("Listing other connections' models", fetch_all)
         return rows if done else []
@@ -3093,17 +3112,27 @@ class Interactive:
         if self.agent.items or self.busy:
             return
         try:
-            connections.mutate({"operation": "activate", "id": cid, "model": model})
-        except ValueError as exc:
+            with self.agent._session_lock():
+                before = self.dir
+                # Another terminal or the browser may have used the session while the picker was open.
+                try:
+                    transcript = json.loads((before / "transcript.json").read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    transcript = {}
+                items = transcript.get("items", transcript) if isinstance(transcript, dict) else transcript
+                if items:
+                    self.say("This session has been used in another Freehand. /new starts a fresh session.", "err")
+                    return
+                connections.mutate({"operation": "activate", "id": cid, "model": model})
+                overrides = {k: v for k, v in self.overrides.items() if k not in session.CONNECTION_SETTINGS}
+                d = session.create(self.cwd, interactive=True, overrides={**overrides, **self.permissions()})
+                self.open(d)
+                self.overrides = overrides
+                self.model_cache.clear()
+                discard(before)
+        except (SessionBusy, ValueError) as exc:
             self.say(str(exc), "err")
             return
-        overrides = {k: v for k, v in self.overrides.items() if k not in session.CONNECTION_SETTINGS}
-        before = self.dir
-        d = session.create(self.cwd, interactive=True, overrides={**overrides, **self.permissions()})
-        self.open(d)
-        self.overrides = overrides
-        self.model_cache.clear()
-        discard(before)
         self.forget_inputs()
         self.start_over()
         self.say(f"Model: {self.agent.cfg['model']}")

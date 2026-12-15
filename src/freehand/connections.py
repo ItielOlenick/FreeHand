@@ -288,10 +288,10 @@ def mutate(request: dict) -> dict:
             if request.get("model") is not None:
                 # A pick from the grouped picker for a connection without a default model: only the model is
                 # set on the stored profile, never a config snapshot from the client (edits made elsewhere survive).
-                require(isinstance(request["model"], str) and 0 < len(request["model"].strip()) <= 200,
-                        "Choose a model (1–200 characters).")
+                models = clean_models([request["model"]])
+                require(bool(models), "Choose a model (1–1000 characters).")
                 config = deepcopy(config)
-                config["model"] = request["model"].strip()
+                config["model"] = models[0]
                 profiles[cid]["config"] = config
             require(config.get("model") or session.DEFAULT_MODELS.get(config.get("provider") or providers.RESPONSES),
                     "Choose a default model before using this connection for new conversations.")

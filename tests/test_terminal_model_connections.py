@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+import textwrap
 import threading
+from pathlib import Path
 
 import pytest
 
+from fake_providers import FakeChat
 from freehand import connections, session, ui
 from freehand.runtime import copilot
-from fake_providers import FakeChat
+from freehand.runtime.agent import Agent
 from repl_driver import Driver, wait_until
 
 
@@ -32,10 +37,10 @@ def saved_connections():
 
 def choose(drv, keys):
     drv.send("/model\r")
-    wait_until(lambda: drv.app.asking == "Model", timeout=3, what="model picker")
+    wait_until(lambda: drv.app.asking == "Model", what="model picker")
     drv.send(keys)
     wait_until(lambda: drv.app.asking is None and drv.app.prompt.app.is_running,
-               timeout=3, what="model choice")
+               what="model choice")
 
 
 @pytest.mark.parametrize("keys, model", [("work-only\r", "work-only"),
@@ -68,7 +73,7 @@ def test_pick_other_connection_by_model_or_connection_name(tmp_path, monkeypatch
         assert session.read_settings()["active_connection"] == cid
         assert session.read_settings()["connections"]["current"]["config"]["model"] == "shared"
         drv.send("/new\r")
-        wait_until(lambda: "New session" in drv.out, timeout=3)
+        wait_until(lambda: "New session" in drv.out)
         assert drv.app.agent.cfg["connection_id"] == cid and drv.app.agent.cfg["model"] == model
         assert drv.app.agent.cfg["api_base"] == "https://work.example/v1"
     finally:
@@ -202,3 +207,96 @@ def test_first_message_uses_picked_model_endpoint_and_credential(tmp_path):
         if drv:
             drv.quit()
         srv.close()
+
+
+@pytest.mark.parametrize("length", [201, 1000])
+def test_a_saved_model_id_up_to_the_saved_list_limit_can_be_picked(tmp_path, length):
+    cid = saved_connections()
+    model = "m" * length
+    connections.mutate({"operation": "models", "id": cid, "models": [model]})
+    drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+    try:
+        choose(drv, "Work service\r")
+        assert drv.app.agent.cfg["connection_id"] == cid and drv.app.agent.cfg["model"] == model
+        assert session.read_settings()["model"] == model
+    finally:
+        drv.quit()
+
+
+@pytest.mark.parametrize("model", ["m" * 1001, "", "a\nb", 42, []])
+def test_activation_rejects_model_ids_outside_the_saved_list_contract(model):
+    cid = saved_connections()
+    before = session.settings_path().read_bytes()
+    with pytest.raises(ValueError):
+        connections.mutate({"operation": "activate", "id": cid, "model": model})
+    assert session.settings_path().read_bytes() == before
+
+
+def test_a_session_used_by_another_client_is_preserved(tmp_path):
+    cid = saved_connections()
+    before = session.create(tmp_path, interactive=True)
+    drv = Driver(before, tmp_path)
+    try:
+        other = Agent(before)
+        other.start()
+        other.add_user_context("keep the other client's message")
+        assert not drv.app.agent.items
+        transcript = (before / "transcript.json").read_bytes()
+        settings = session.settings_path().read_bytes()
+        drv.app.switch_connection(cid, "work-only")
+        assert drv.app.dir == before and before.exists()
+        assert (before / "transcript.json").read_bytes() == transcript
+        assert session.settings_path().read_bytes() == settings
+    finally:
+        drv.quit()
+
+
+def test_a_session_locked_by_another_client_cannot_be_replaced(tmp_path):
+    cid = saved_connections()
+    before = session.create(tmp_path, interactive=True)
+    drv = Driver(before, tmp_path)
+    try:
+        other = Agent(before)
+        other.start()
+        settings = session.settings_path().read_bytes()
+        with other._session_lock():
+            drv.app.switch_connection(cid, "work-only")
+        assert drv.app.dir == before and before.exists()
+        assert session.settings_path().read_bytes() == settings
+    finally:
+        drv.quit()
+
+
+def test_cancelling_slow_discovery_does_not_delay_process_exit():
+    code = textwrap.dedent('''
+        import sys
+        import threading
+        from pathlib import Path
+        sys.path.insert(0, "tests")
+        from freehand import connections, session, ui
+        from repl_driver import Driver, wait_until
+        from test_terminal_model_connections import saved_connections
+        ui.WARM = False
+        saved_connections()
+        connections.mutate({"name": "Slow", "config": {
+            "provider": "openai-chat", "auth": "none", "api_base": "https://slow.example/v1",
+        }})
+        started = threading.Event()
+        def slow(cfg):
+            started.set()
+            threading.Event().wait(60)
+            return ["slow-model"]
+        ui._fetch_models = slow
+        drv = Driver(session.create(Path.cwd(), interactive=True), Path.cwd())
+        drv.send("/model\\r")
+        wait_until(started.is_set)
+        drv.send("\\x1b")
+        wait_until(lambda: drv.app.asking == "Model")
+        drv.send("\\x1b")
+        wait_until(lambda: drv.app.asking is None and drv.app.prompt.app.is_running)
+        drv.quit()
+        print("cancelled discovery and quit")
+    ''')
+    result = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, text=True, timeout=10, check=True)
+    assert "cancelled discovery and quit" in result.stdout
